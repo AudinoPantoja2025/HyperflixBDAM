@@ -263,6 +263,61 @@ def _build_pipeline(feature_columns: list[str], num_trees: int, max_depth: int, 
     return Pipeline(stages=[imputer, assembler, classifier])
 
 
+def evaluate_movie_rating_model(model, test_data) -> dict[str, Any]:
+    """Evaluate an already-fitted Fase 2 model on an independent test frame."""
+    try:
+        from pyspark.ml.evaluation import MulticlassClassificationEvaluator
+        from pyspark.sql import functions as F
+    except ImportError as exc:
+        raise SparkJobError("PySpark MLlib no esta disponible") from exc
+
+    predictions = model.transform(test_data).withColumn(
+        "prediction_category",
+        F.when(F.col("prediction") == 1.0, F.lit("Alta")).otherwise(F.lit("Baja")),
+    )
+    metrics: dict[str, float] = {}
+    for metric in ("accuracy", "weightedPrecision", "weightedRecall", "f1"):
+        evaluator = MulticlassClassificationEvaluator(
+            labelCol=LABEL_COLUMN,
+            predictionCol="prediction",
+            metricName=metric,
+        )
+        metrics[metric] = float(evaluator.evaluate(predictions))
+
+    class_metrics = {}
+    for label, category in ((0.0, "Baja"), (1.0, "Alta")):
+        class_metrics[category] = {}
+        for metric in ("precisionByLabel", "recallByLabel"):
+            evaluator = MulticlassClassificationEvaluator(
+                labelCol=LABEL_COLUMN,
+                predictionCol="prediction",
+                metricName=metric,
+                metricLabel=label,
+            )
+            class_metrics[category][metric] = float(evaluator.evaluate(predictions))
+
+    confusion_rows = (
+        predictions.groupBy(LABEL_COLUMN, "prediction")
+        .count()
+        .orderBy(LABEL_COLUMN, "prediction")
+        .collect()
+    )
+    confusion = [
+        {
+            "real": "Alta" if row[LABEL_COLUMN] == 1.0 else "Baja",
+            "predicha": "Alta" if row["prediction"] == 1.0 else "Baja",
+            "cantidad": int(row["count"]),
+        }
+        for row in confusion_rows
+    ]
+    return {
+        "predictions": predictions,
+        "metrics": metrics,
+        "class_metrics": class_metrics,
+        "confusion_matrix": confusion,
+    }
+
+
 def train_movie_rating_classifier(
     spark,
     movies,
@@ -331,48 +386,8 @@ def train_movie_rating_classifier(
 
     pipeline = _build_pipeline(feature_columns, num_trees, max_depth, seed)
     model = pipeline.fit(train_data)
-    predictions = model.transform(test_data)
-
-    try:
-        from pyspark.ml.evaluation import MulticlassClassificationEvaluator
-    except ImportError as exc:
-        raise SparkJobError("PySpark MLlib no esta disponible") from exc
-
-    metrics: dict[str, Any] = {}
-    for metric in ("accuracy", "weightedPrecision", "weightedRecall", "f1"):
-        evaluator = MulticlassClassificationEvaluator(
-            labelCol=LABEL_COLUMN,
-            predictionCol="prediction",
-            metricName=metric,
-        )
-        metrics[metric] = float(evaluator.evaluate(predictions))
-
-    class_metrics = {}
-    for label, category in ((0.0, "Baja"), (1.0, "Alta")):
-        class_metrics[category] = {}
-        for metric in ("precisionByLabel", "recallByLabel"):
-            evaluator = MulticlassClassificationEvaluator(
-                labelCol=LABEL_COLUMN,
-                predictionCol="prediction",
-                metricName=metric,
-                metricLabel=label,
-            )
-            class_metrics[category][metric] = float(evaluator.evaluate(predictions))
-
-    confusion_rows = (
-        predictions.groupBy(LABEL_COLUMN, "prediction")
-        .count()
-        .orderBy(LABEL_COLUMN, "prediction")
-        .collect()
-    )
-    confusion = [
-        {
-            "real": "Alta" if row[LABEL_COLUMN] == 1.0 else "Baja",
-            "predicha": "Alta" if row["prediction"] == 1.0 else "Baja",
-            "cantidad": int(row["count"]),
-        }
-        for row in confusion_rows
-    ]
+    evaluation = evaluate_movie_rating_model(model, test_data)
+    predictions = evaluation["predictions"]
     train_count = train_data.count()
     test_count = test_data.count()
 
@@ -388,9 +403,9 @@ def train_movie_rating_classifier(
         "train_data": train_data,
         "test_data": test_data,
         "predictions": predictions,
-        "metrics": metrics,
-        "class_metrics": class_metrics,
-        "confusion_matrix": confusion,
+        "metrics": evaluation["metrics"],
+        "class_metrics": evaluation["class_metrics"],
+        "confusion_matrix": evaluation["confusion_matrix"],
         "class_counts": class_counts,
         "train_class_counts": class_support(train_data),
         "test_class_counts": class_support(test_data),
